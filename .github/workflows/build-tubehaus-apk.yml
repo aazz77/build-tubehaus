@@ -1,0 +1,194 @@
+name: Build TubeHaus APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "App tag, e.g. app-v3.1.0 (empty = newest app-v*)"
+        required: false
+        type: string
+      with_v8:
+        description: "Also compile V8 for arm64, like the official APK (slow the first time)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM: biolend83/tubehaus
+
+jobs:
+  v8:
+    if: inputs.with_v8
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      V8_BRANCH: "13.0"
+    steps:
+      - name: Cache V8
+        id: cache
+        uses: actions/cache@v5
+        with:
+          path: v8-out
+          key: v8-android-arm64-13.0-full-v1
+
+      - name: Free disk space
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/.ghcup /usr/share/swift
+
+      # same steps and flags as upstream's v8-build branch
+      - name: Build V8
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$HOME/depot_tools"
+          export PATH="$HOME/depot_tools:$PATH"
+          mkdir -p "$HOME/v8" && cd "$HOME/v8"
+          fetch --nohooks --no-history v8
+          echo "target_os = ['android']" >> .gclient
+          cd v8
+          git fetch --depth 1 origin "refs/branch-heads/$V8_BRANCH"
+          git checkout FETCH_HEAD
+          gclient sync -D --no-history
+          gn gen out/arm64 --args='
+            target_os="android" target_cpu="arm64" is_debug=false is_component_build=false
+            v8_monolithic=true v8_static_library=true v8_use_external_startup_data=false
+            v8_enable_i18n_support=false v8_enable_webassembly=false v8_enable_maglev=false
+            v8_enable_gdbjit=false v8_enable_vtunejit=false v8_enable_disassembler=false
+            v8_enable_object_print=false v8_enable_verify_heap=false v8_enable_slow_dchecks=false
+            v8_enable_debugging_features=false v8_enable_snapshot_compression=true
+            symbol_level=0 use_custom_libcxx=false treat_warnings_as_errors=false
+            optimize_for_size=true exclude_unwind_tables=true'
+          ninja -C out/arm64 v8_monolith
+          mkdir -p "$GITHUB_WORKSPACE/v8-out/lib"
+          cp out/arm64/obj/libv8_monolith.a "$GITHUB_WORKSPACE/v8-out/lib/"
+          cp -r include "$GITHUB_WORKSPACE/v8-out/include"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: v8-arm64
+          path: v8-out
+          retention-days: 7
+
+  build:
+    needs: v8
+    # run when V8 was built, or was not asked for
+    if: ${{ !cancelled() && (needs.v8.result == 'success' || needs.v8.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Find the release tag
+        id: rel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          tag="$INPUT_TAG"
+          if [ -z "$tag" ]; then
+            # v* tags are the server; the Android app is released as app-v*
+            tag=$(gh api --paginate "repos/$UPSTREAM/releases?per_page=100" \
+              --jq '.[] | select(.draft | not) | .tag_name | select(startswith("app-v"))' | sort -V | tail -n 1)
+          fi
+          [[ "$tag" =~ ^app-v[0-9A-Za-z._-]+$ ]] || { echo "::error::no valid app-v* tag: '$tag'"; exit 1; }
+          echo "Building $tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${tag#app-v}" >> "$GITHUB_OUTPUT"
+
+      - name: Download and unzip the source code
+        env:
+          TAG: ${{ steps.rel.outputs.tag }}
+        run: |
+          curl -fsSL --retry 3 -o source.zip "https://github.com/$UPSTREAM/archive/refs/tags/$TAG.zip"
+          unzip -q source.zip -d unzipped
+          mv unzipped/* src
+
+      - name: Add V8
+        if: inputs.with_v8
+        uses: actions/download-artifact@v8
+        with:
+          name: v8-arm64
+          path: src/android/v8
+
+      - name: Patch for per-ABI APKs
+        working-directory: src
+        run: |
+          cat >> android/build.gradle.kts <<'KTS'
+
+          // added by CI: one release APK per ABI
+          android {
+              splits {
+                  abi {
+                      isEnable = true
+                      reset()
+                      include("arm64-v8a", "armeabi-v7a")
+                      isUniversalApk = false
+                  }
+              }
+          }
+          KTS
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: gradle/actions/setup-gradle@v5
+
+      - name: Signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASSWORD" ] || { echo "::error::set the KEYSTORE_B64 and KEYSTORE_PASSWORD secrets"; exit 1; }
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+
+      - name: Build release APKs
+        working-directory: src
+        env:
+          TUBEHAUS_KEYSTORE: ${{ runner.temp }}/release.jks
+          TUBEHAUS_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          TUBEHAUS_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          TUBEHAUS_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          # an empty value is not the same as unset for build.gradle.kts
+          [ -n "$TUBEHAUS_KEY_ALIAS" ] || unset TUBEHAUS_KEY_ALIAS
+          [ -n "$TUBEHAUS_KEY_PASSWORD" ] || unset TUBEHAUS_KEY_PASSWORD
+          bash ./gradlew --no-daemon :android:assembleRelease
+
+      - name: Verify and rename
+        env:
+          VERSION: ${{ steps.rel.outputs.version }}
+          WITH_V8: ${{ inputs.with_v8 }}
+        run: |
+          set -euo pipefail
+          apksigner=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n 1)
+          mkdir dist
+          for abi in arm64-v8a armeabi-v7a; do
+            apk=$(find src/android/build/outputs/apk/release -name "*-$abi-release.apk")
+            "$apksigner" verify --print-certs "$apk"
+            libs=$(unzip -Z1 "$apk" | grep '^lib/')
+            echo "$libs"
+            if echo "$libs" | grep -v "^lib/$abi/"; then echo "::error::other ABI in $abi APK"; exit 1; fi
+            if [ "$abi" = arm64-v8a ] && [ "$WITH_V8" = true ]; then
+              echo "$libs" | grep -q 'libthv8\.so' || { echo "::error::V8 missing"; exit 1; }
+            fi
+            cp "$apk" "dist/TubeHaus-$VERSION-$abi.apk"
+          done
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: TubeHaus-${{ steps.rel.outputs.version }}-arm64-v8a
+          path: dist/*-arm64-v8a.apk
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: TubeHaus-${{ steps.rel.outputs.version }}-armeabi-v7a
+          path: dist/*-armeabi-v7a.apk
+          if-no-files-found: error
+
+      - name: Remove the key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.jks"
